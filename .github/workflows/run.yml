@@ -1,7 +1,8 @@
+
 name: 刷步数
 
 on:
-   workflow_dispatch:
+  workflow_dispatch:
 
 jobs:
   build:
@@ -12,20 +13,21 @@ jobs:
         uses: actions/checkout@v5
         with:
           token: ${{ secrets.PAT }} #此处PAT需要申请，教程详见：README
+
       - name: Update system and install zsh
         run: |
           sudo -E apt-get -qq update
           sudo -E apt-get install zsh -y
-          
+
       - name: 初始化Python
         uses: actions/setup-python@v6
         with:
           python-version: "3.10"
-          
+
       - name: 开始
         env:
-            CONFIG: ${{ secrets.CONFIG }}
-            AES_KEY: ${{ secrets.AES_KEY }}
+          CONFIG: ${{ secrets.CONFIG }}
+          AES_KEY: ${{ secrets.AES_KEY }}
         run: |
           pip3 install -r requirements.txt
           python3 main.py
@@ -37,3 +39,92 @@ jobs:
           git add .
           git commit -m "persist tokens trigger by ${{ github.event_name }}"
           git push origin master
+
+      # 步数更新完成后，发送 Bemfa 通知
+      - name: Bemfa 通知其他设备
+        if: success()
+        env:
+          BEMFA_URL: ${{ vars.BEMFA_URL }}
+          BEMFA_HDADER: ${{ vars.BEMFA_HDADER }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 检查配置
+          if [[ -z "$BEMFA_URL" || -z "$BEMFA_HDADER" ]]; then
+            echo "Bemfa 配置变量缺失"
+            exit 1
+          fi
+
+          # 检查 readme.c
+          if [[ ! -f "readme.c" ]]; then
+            echo "readme.c 文件不存在"
+            exit 1
+          fi
+
+          # Base64 解码获取 Authorization Token
+          BEMFA_TOKEN="$(base64 --decode readme.c | tr -d '\r\n')"
+
+          if [[ -z "$BEMFA_TOKEN" ]]; then
+            echo "Bemfa Token 解码失败"
+            exit 1
+          fi
+
+          echo "正在发送 Bemfa 通知..."
+
+          # 发送 GET 请求，只请求一次，不进行重试
+          HTTP_CODE=$(curl \
+            --silent \
+            --show-error \
+            --connect-timeout 15 \
+            --max-time 30 \
+            --output /tmp/bemfa_response.txt \
+            --write-out "%{http_code}" \
+            --request GET \
+            "$BEMFA_URL" \
+            --header "Host: $BEMFA_HDADER" \
+            --header "Authorization: Bearer $BEMFA_TOKEN" \
+            --header "User-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1" \
+            --header "Accept: application/json, text/plain, */*")
+
+          echo "Bemfa HTTP 状态码: $HTTP_CODE"
+
+          # 读取 JSON 中的 message 字段
+          MESSAGE=$(python3 -c '
+          import json
+          import sys
+
+          try:
+              data = json.load(sys.stdin)
+              message = data.get("message", "")
+              if not isinstance(message, str):
+                  message = ""
+              print(message)
+          except Exception:
+              sys.exit(2)
+          ' < /tmp/bemfa_response.txt) || {
+            echo "Bemfa 返回内容不是有效 JSON"
+            cat /tmp/bemfa_response.txt
+            exit 1
+          }
+
+          echo "Bemfa message: $MESSAGE"
+
+          # Token 失效：不重试，直接结束
+          if [[ "${MESSAGE,,}" == *token* ]]; then
+            echo "::error::Bemfa Token 已失效，请检查 readme.c"
+            exit 1
+          fi
+
+          # message 包含 Ok：通知成功
+          if [[ "$MESSAGE" == *Ok* ]]; then
+            echo "Bemfa 通知成功"
+            exit 0
+          fi
+
+          # 其他响应：不重试，直接报错
+          echo "::error::Bemfa 通知失败，未收到预期的 Ok 响应"
+          echo "HTTP 状态码: $HTTP_CODE"
+          echo "完整响应内容:"
+          cat /tmp/bemfa_response.txt
+          exit 1
