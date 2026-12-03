@@ -4,15 +4,22 @@ name: 刷步数
 on:
   workflow_dispatch:
 
+concurrency:
+  group: mimotion-master
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+
     steps:
       - name: Checkout codes
         uses: actions/checkout@v5
         with:
-          token: ${{ secrets.PAT }} #此处PAT需要申请，教程详见：README
+          token: ${{ secrets.PAT }}
+          fetch-depth: 0
+          ref: master
 
       - name: Update system and install zsh
         run: |
@@ -33,14 +40,46 @@ jobs:
           python3 main.py
 
       - name: persist tokens
+        shell: bash
         run: |
+          set -euo pipefail
+
           git config user.name github-actions
           git config user.email github-actions@users.noreply.github.com
-          git add .
-          git commit -m "persist tokens trigger by ${{ github.event_name }}"
-          git push origin master
 
-      # 步数更新完成后，发送 Bemfa 通知
+          BRANCH="${GITHUB_REF_NAME}"
+
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "没有需要保存的文件"
+            exit 0
+          fi
+
+          git commit -m "persist tokens trigger by ${GITHUB_EVENT_NAME}"
+
+          for attempt in 1 2 3; do
+            echo "同步远程仓库，第 ${attempt}/3 次尝试"
+
+            git fetch origin "${BRANCH}"
+
+            if ! git rebase FETCH_HEAD; then
+              echo "::error::Git Rebase 失败，可能存在文件内容冲突"
+              git rebase --abort || true
+              exit 1
+            fi
+
+            if git push origin "HEAD:${BRANCH}"; then
+              echo "文件保存成功，Git Push 完成"
+              exit 0
+            fi
+
+            echo "Git Push 失败，准备重新同步远程仓库"
+          done
+
+          echo "::error::Git Push 连续失败 3 次"
+          exit 1
+
       - name: Bemfa 通知其他设备
         if: success()
         env:
@@ -50,19 +89,16 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 检查配置
           if [[ -z "$BEMFA_URL" || -z "$BEMFA_HDADER" ]]; then
             echo "Bemfa 配置变量缺失"
             exit 1
           fi
 
-          # 检查 readme.c
           if [[ ! -f "readme.c" ]]; then
             echo "readme.c 文件不存在"
             exit 1
           fi
 
-          # Base64 解码获取 Authorization Token
           BEMFA_TOKEN="$(base64 --decode readme.c | tr -d '\r\n')"
 
           if [[ -z "$BEMFA_TOKEN" ]]; then
@@ -72,7 +108,6 @@ jobs:
 
           echo "正在发送 Bemfa 通知..."
 
-          # 发送 GET 请求，只请求一次，不进行重试
           HTTP_CODE=$(curl \
             --silent \
             --show-error \
@@ -89,7 +124,6 @@ jobs:
 
           echo "Bemfa HTTP 状态码: $HTTP_CODE"
 
-          # 读取 JSON 中的 message 字段
           MESSAGE=$(python3 -c '
           import json
           import sys
@@ -110,19 +144,16 @@ jobs:
 
           echo "Bemfa message: $MESSAGE"
 
-          # Token 失效：不重试，直接结束
           if [[ "${MESSAGE,,}" == *token* ]]; then
-            echo "::error::Bemfa Token 已失效，请检查 readme.c"
+            echo "::error::BT 已失效，请检查 readme.c"
             exit 1
           fi
 
-          # message 包含 Ok：通知成功
           if [[ "$MESSAGE" == *Ok* ]]; then
             echo "Bemfa 通知成功"
             exit 0
           fi
 
-          # 其他响应：不重试，直接报错
           echo "::error::Bemfa 通知失败，未收到预期的 Ok 响应"
           echo "HTTP 状态码: $HTTP_CODE"
           echo "完整响应内容:"
