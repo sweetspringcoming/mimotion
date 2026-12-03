@@ -47,8 +47,6 @@ jobs:
           git config user.name github-actions
           git config user.email github-actions@users.noreply.github.com
 
-          BRANCH="${GITHUB_REF_NAME}"
-
           git add -A
 
           if git diff --cached --quiet; then
@@ -61,7 +59,7 @@ jobs:
           for attempt in 1 2 3; do
             echo "同步远程仓库，第 ${attempt}/3 次尝试"
 
-            git fetch origin "${BRANCH}"
+            git fetch origin master
 
             if ! git rebase FETCH_HEAD; then
               echo "::error::Git Rebase 失败，可能存在文件内容冲突"
@@ -69,7 +67,7 @@ jobs:
               exit 1
             fi
 
-            if git push origin "HEAD:${BRANCH}"; then
+            if git push origin HEAD:master; then
               echo "文件保存成功，Git Push 完成"
               exit 0
             fi
@@ -80,69 +78,85 @@ jobs:
           echo "::error::Git Push 连续失败 3 次"
           exit 1
 
-      - name: Bemfa 通知其他设备
+      - name: B 通知其他设备
         if: success()
-        env:
-          BEMFA_URL: ${{ vars.BEMFA_URL }}
-          BEMFA_HDADER: ${{ vars.BEMFA_HDADER }}
         shell: bash
+        env:
+          B_URL: ${{ secrets.BEMFA_URL }}
+          B_HDADER: ${{ secrets.BEMFA_HDADER }}
         run: |
           set -euo pipefail
 
-          if [[ -z "$BEMFA_URL" || -z "$BEMFA_HDADER" ]]; then
-            echo "Bemfa 配置变量缺失"
+          if [[ -z "$B_URL" || -z "$B_HDADER" ]]; then
+            echo "::error::B 配置缺失，请检查 Repository secrets"
             exit 1
           fi
 
           if [[ ! -f "readme.c" ]]; then
-            echo "readme.c 文件不存在"
+            echo "::error::readme.c 文件不存在"
             exit 1
           fi
 
-          BEMFA_TOKEN="$(base64 --decode readme.c | tr -d '\r\n')"
+          B_TOKEN="$(base64 --decode readme.c | tr -d '\r\n')"
 
-          if [[ -z "$BEMFA_TOKEN" ]]; then
-            echo "Bemfa Token 解码失败"
+          if [[ -z "$B_TOKEN" ]]; then
+            echo "::error::B Token 解码失败"
             exit 1
           fi
 
-          echo "正在发送 Bemfa 通知..."
+          echo "正在发送 B 通知..."
 
-          HTTP_CODE=$(curl \
+          if HTTP_CODE=$(curl \
             --silent \
             --show-error \
             --connect-timeout 15 \
             --max-time 30 \
-            --output /tmp/bemfa_response.txt \
+            --output /tmp/text_response.txt \
             --write-out "%{http_code}" \
             --request GET \
-            "$BEMFA_URL" \
-            --header "Host: $BEMFA_HDADER" \
-            --header "Authorization: Bearer $BEMFA_TOKEN" \
+            "$B_URL" \
+            --header "Host: $B_HDADER" \
+            --header "Authorization: Bearer $B_TOKEN" \
             --header "User-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1" \
-            --header "Accept: application/json, text/plain, */*")
-
-          echo "Bemfa HTTP 状态码: $HTTP_CODE"
+            --header "Accept: application/json, text/plain, */*"); then
+            echo "B HTTP 状态码: $HTTP_CODE"
+          else
+            echo "::error::B 请求执行失败"
+            if [[ -f /tmp/text_response.txt ]]; then
+              echo "响应内容:"
+              cat /tmp/text_response.txt
+            fi
+            exit 1
+          fi
 
           MESSAGE=$(python3 -c '
           import json
           import sys
 
           try:
-              data = json.load(sys.stdin)
+              with open("/tmp/text_response.txt", "r", encoding="utf-8") as f:
+                  data = json.load(f)
+
+              if not isinstance(data, dict):
+                  sys.exit(2)
+
               message = data.get("message", "")
+
               if not isinstance(message, str):
                   message = ""
+
               print(message)
+
           except Exception:
               sys.exit(2)
-          ' < /tmp/bemfa_response.txt) || {
-            echo "Bemfa 返回内容不是有效 JSON"
-            cat /tmp/bemfa_response.txt
+          ') || {
+            echo "::error::B 返回内容不是有效 JSON"
+            echo "完整响应内容:"
+            cat /tmp/text_response.txt
             exit 1
           }
 
-          echo "Bemfa message: $MESSAGE"
+          echo "B message: $MESSAGE"
 
           if [[ "${MESSAGE,,}" == *token* ]]; then
             echo "::error::BT 已失效，请检查 readme.c"
@@ -150,12 +164,12 @@ jobs:
           fi
 
           if [[ "$MESSAGE" == *Ok* ]]; then
-            echo "Bemfa 通知成功"
+            echo "B 通知成功"
             exit 0
           fi
 
-          echo "::error::Bemfa 通知失败，未收到预期的 Ok 响应"
+          echo "::error::B 通知失败，未收到预期的 Ok 响应"
           echo "HTTP 状态码: $HTTP_CODE"
           echo "完整响应内容:"
-          cat /tmp/bemfa_response.txt
+          cat /tmp/text_response.txt
           exit 1
